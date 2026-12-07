@@ -116,6 +116,12 @@ class Dispatcher extends Controller
             );
         }
 
+        // The class was resolved from the request leniently: every spelling that converts to the same
+        // CamelCase name loads the same class, and a plugin request falls back to the application's own
+        // classes. The request must name the controller it loaded canonically, since the name is handed
+        // to the controller as its identity
+        self::validateController($plugin, $controller, $controllerClass, $container->get('minphp.constants'));
+
         if (null === $action) {
             $action = 'index';
         }
@@ -172,6 +178,78 @@ class Dispatcher extends Controller
         ) {
             $ctrl->render();
         }
+    }
+
+    /**
+     * Ensures the request names the controller class it resolved to: the controller and plugin segments
+     * must be the canonical file-case names of the class and of the plugin directory, and the class must
+     * be declared within the plugin's directory, or within the application's controllers directory when
+     * no plugin is requested
+     *
+     * @param string|null $plugin The plugin segment of the request, if any
+     * @param string $controller The controller segment of the request
+     * @param string $controllerClass The class resolved for the controller
+     * @param array $constants The minphp.constants
+     * @throws Exception thrown (404) when the request does not canonically name the resolved controller
+     */
+    private static function validateController($plugin, $controller, $controllerClass, array $constants)
+    {
+        $reflection = new ReflectionClass($controllerClass);
+
+        // The name of the class as its file is named. A class for a name that begins with a digit is
+        // declared with a leading underscore
+        $canonical = Loader::fromCamelCase($reflection->getName());
+        if (substr($canonical, 0, 1) === '_' && is_numeric(substr($canonical, 1, 1))) {
+            $canonical = substr($canonical, 1);
+        }
+
+        $valid = ($controller === $canonical);
+
+        if ($valid && $plugin) {
+            $valid = ($plugin === Loader::fromCamelCase(Loader::toCamelCase($plugin)));
+        }
+
+        if ($valid) {
+            if ($plugin) {
+                // The plugin segment must be the plugin's own directory, not a path to another (e.g. "..")
+                $directory = realpath($constants['PLUGINDIR'] . $plugin);
+                $valid = ($directory !== false && basename($directory) === $plugin);
+            } elseif (isset($constants['CONTROLLERDIR'])) {
+                $directory = $constants['CONTROLLERDIR'];
+            } else {
+                $directory = $constants['ROOTWEBDIR'] . $constants['APPDIR'] . 'controllers' . DIRECTORY_SEPARATOR;
+            }
+
+            $valid = $valid && self::isFileWithin($reflection->getFileName(), $directory);
+        }
+
+        if (!$valid) {
+            throw new Exception(sprintf('%s is not a valid controller', $controller), 404);
+        }
+    }
+
+    /**
+     * Determines whether the given file is within the given directory, or a subdirectory of it
+     *
+     * @param string|false $file The path to the file, or false if the class has no file (e.g. it was evaluated)
+     * @param string $directory The path to the directory
+     * @return boolean True if the file is within the directory, false otherwise
+     */
+    private static function isFileWithin($file, $directory)
+    {
+        $file = ($file === false ? false : realpath($file));
+        $directory = realpath($directory);
+
+        if ($file === false || $directory === false) {
+            return false;
+        }
+
+        $directory = rtrim($directory, '/\\') . DIRECTORY_SEPARATOR;
+
+        // Paths are not case sensitive on Windows
+        return DIRECTORY_SEPARATOR === '\\'
+            ? strncasecmp($file, $directory, strlen($directory)) === 0
+            : strncmp($file, $directory, strlen($directory)) === 0;
     }
 
     /**
